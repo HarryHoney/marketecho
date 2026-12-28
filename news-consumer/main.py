@@ -236,18 +236,28 @@ def rabbit_mq_listener_setup(
             cached_signal = active_cache.lookup(semantic_query_text, threshold=cache_threshold)
             if cached_signal is not None:
                 L2_SEMANTIC_CACHE_HITS_TOTAL.inc()
-                pb_signal = active_sink.save(
-                    article=article,
-                    signal=cached_signal,
-                    semantic_cache_hit=True,
-                )
-                active_notifier.notify_signal(
-                    article=article,
-                    signal=cached_signal,
-                    semantic_cache_hit=True,
-                )
+                if hasattr(active_sink, "save_idempotent"):
+                    pb_signal, inserted = active_sink.save_idempotent(
+                        article=article,
+                        signal=cached_signal,
+                        semantic_cache_hit=True,
+                    )
+                else:
+                    pb_signal = active_sink.save(
+                        article=article,
+                        signal=cached_signal,
+                        semantic_cache_hit=True,
+                    )
+                    inserted = True
+                if inserted:
+                    active_notifier.notify_signal(
+                        article=article,
+                        signal=cached_signal,
+                        semantic_cache_hit=True,
+                    )
                 logger.info(
-                    "L2 Semantic Cache HIT for article_id=%s companies=%s tickers=%s indices=%s sentiment=%s",
+                    "L2 Semantic Cache HIT (inserted=%s) for article_id=%s companies=%s tickers=%s indices=%s sentiment=%s",
+                    inserted,
                     pb_signal.article_id,
                     list(pb_signal.companies),
                     list(pb_signal.tickers),
@@ -267,18 +277,28 @@ def rabbit_mq_listener_setup(
             )
             if isinstance(signal, MarketSignalSchema):
                 active_cache.store(semantic_query_text, signal)
-                pb_signal = active_sink.save(
-                    article=article,
-                    signal=signal,
-                    semantic_cache_hit=False,
-                )
-                active_notifier.notify_signal(
-                    article=article,
-                    signal=signal,
-                    semantic_cache_hit=False,
-                )
+                if hasattr(active_sink, "save_idempotent"):
+                    pb_signal, inserted = active_sink.save_idempotent(
+                        article=article,
+                        signal=signal,
+                        semantic_cache_hit=False,
+                    )
+                else:
+                    pb_signal = active_sink.save(
+                        article=article,
+                        signal=signal,
+                        semantic_cache_hit=False,
+                    )
+                    inserted = True
+                if inserted:
+                    active_notifier.notify_signal(
+                        article=article,
+                        signal=signal,
+                        semantic_cache_hit=False,
+                    )
                 logger.info(
-                    "Persisted MarketSignal for article_id=%s companies=%s tickers=%s indices=%s sentiment=%s score=%.2f",
+                    "Persisted MarketSignal (inserted=%s) for article_id=%s companies=%s tickers=%s indices=%s sentiment=%s score=%.2f",
+                    inserted,
                     pb_signal.article_id,
                     list(pb_signal.companies),
                     list(pb_signal.tickers),

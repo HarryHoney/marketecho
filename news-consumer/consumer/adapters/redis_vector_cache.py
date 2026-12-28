@@ -204,7 +204,9 @@ class RedisVectorSemanticCache:
 
         query_vec = InMemoryVectorSemanticCache._normalize(self.embedder.embed(cleaned))
 
-        # 1. Try RediSearch HNSW KNN query if available
+        # 1. Try RediSearch HNSW KNN query if available.
+        # When FT.SEARCH succeeds, return None immediately on below-threshold match
+        # instead of falling through to a full scan of every key in Redis!
         if self._ft_available:
             try:
                 res = self.redis.execute_command(
@@ -241,8 +243,10 @@ class RedisVectorSemanticCache:
                             threshold,
                         )
                         return MarketSignalSchema.model_validate_json(field_map["signal_json"])
+                # Successful HNSW lookup, nearest match was below threshold (or index empty)
+                return None
             except Exception as exc:
-                logger.debug("HNSW FT.SEARCH fallback to hash scan: %s", exc)
+                logger.warning("HNSW FT.SEARCH error (falling back to Redis hash scan): %s", exc)
 
         # 2. Vectorized cosine similarity scan over active Redis L2 hashes
         best_score = -1.0
@@ -299,11 +303,13 @@ def create_semantic_cache_from_env(embedder: TextEmbedder | None = None):
     ttl_seconds = int(os.environ.get("L2_CACHE_TTL_SECONDS", str(DEFAULT_L2_TTL_SECONDS)))
     redis_host = os.environ.get("REDIS_HOST", "localhost")
     redis_port = int(os.environ.get("REDIS_PORT", "6379"))
+    redis_password = os.environ.get("REDIS_PASSWORD") or None
 
     try:
         client = redis.Redis(
             host=redis_host,
             port=redis_port,
+            password=redis_password,
             socket_connect_timeout=2.0,
             socket_timeout=2.0,
         )

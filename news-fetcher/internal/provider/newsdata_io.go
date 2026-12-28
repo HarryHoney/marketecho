@@ -41,16 +41,23 @@ func (n *NewsDataIO) httpClient() *http.Client {
 	return &http.Client{Timeout: 10 * time.Second}
 }
 
+func (n *NewsDataIO) sanitizeErr(err error) error {
+	if err == nil || n.APIKey == "" {
+		return err
+	}
+	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), n.APIKey, "[REDACTED]"))
+}
+
 func (n *NewsDataIO) FetchLatest(ctx context.Context) ([]*model.Article, error) {
 	reqURL := fmt.Sprintf("%s?apikey=%s&%s", n.URL, n.APIKey, n.QUERY)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", n.sanitizeErr(err))
 	}
 
 	resp, err := n.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("network error while contacting API: %w", err)
+		return nil, fmt.Errorf("network error while contacting API: %w", n.sanitizeErr(err))
 	}
 	defer resp.Body.Close()
 

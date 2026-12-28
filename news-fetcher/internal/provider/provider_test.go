@@ -142,11 +142,14 @@ func TestNewsDataIO_FetchLatest_AndTimeout(t *testing.T) {
 		t.Errorf("unexpected article fields: %+v", articles[0])
 	}
 
-	// Verify context cancellation / timeout is respected
+	// Verify context cancellation / timeout is respected AND API key is redacted from error
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	cancel()
 	_, err = provider.FetchLatest(ctx)
 	if err == nil {
 		t.Fatalf("expected error on cancelled context, got nil")
+	}
+	if strings.Contains(err.Error(), "test-key") {
+		t.Fatalf("API key leaked in error message: %v", err)
 	}
 }

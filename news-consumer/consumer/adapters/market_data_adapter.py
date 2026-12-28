@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from consumer.ports.market_data import EODQuote
+from consumer.ports.market_data import EODQuote, PriceBar, WindowMove
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +111,85 @@ class YahooFinanceMarketDataAdapter:
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
         }
         self._cache: dict[str, EODQuote] = {}
+        self._bars_cache: dict[tuple[str, str, str], list[PriceBar]] = {}
+
+    def get_intraday_bars(
+        self,
+        symbol: str,
+        interval: str = "5m",
+        range_str: str = "5d",
+    ) -> list[PriceBar]:
+        clean_sym = symbol.strip().upper()
+        if not clean_sym:
+            return []
+        cache_key = (clean_sym, interval, range_str)
+        if cache_key in self._bars_cache:
+            return self._bars_cache[cache_key]
+
+        candidates = [clean_sym]
+        if "." in clean_sym:
+            candidates.append(clean_sym.replace(".", "-"))
+        if clean_sym in INDEX_ETF_FALLBACKS:
+            candidates.append(INDEX_ETF_FALLBACKS[clean_sym])
+        if not clean_sym.startswith("^"):
+            candidates.append(f"{clean_sym}.NS")
+
+        for cand in candidates:
+            bars = self._fetch_bars_from_yahoo(cand, interval=interval, range_str=range_str)
+            if bars:
+                self._bars_cache[cache_key] = bars
+                return bars
+        return []
+
+    def _fetch_bars_from_yahoo(
+        self,
+        symbol: str,
+        interval: str = "5m",
+        range_str: str = "5d",
+    ) -> list[PriceBar]:
+        encoded = urllib.parse.quote(symbol, safe="^")
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            url = f"https://{host}/v8/finance/chart/{encoded}?interval={interval}&range={range_str}"
+            try:
+                payload = self._http_get_json(url)
+                if not payload:
+                    continue
+                results = (payload.get("chart") or {}).get("result") or []
+                if not results:
+                    continue
+                res = results[0]
+                timestamps = res.get("timestamp") or []
+                indicators = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+                opens = indicators.get("open") or []
+                closes = indicators.get("close") or []
+                highs = indicators.get("high") or []
+                lows = indicators.get("low") or []
+
+                bars: list[PriceBar] = []
+                for idx, ts in enumerate(timestamps):
+                    if idx >= len(opens) or idx >= len(closes):
+                        continue
+                    o = opens[idx]
+                    c = closes[idx]
+                    if o is None or c is None:
+                        continue
+                    h = highs[idx] if idx < len(highs) and highs[idx] is not None else max(o, c)
+                    l = lows[idx] if idx < len(lows) and lows[idx] is not None else min(o, c)
+                    bars.append(
+                        PriceBar(
+                            timestamp_unix=int(ts),
+                            open_price=float(o),
+                            close_price=float(c),
+                            high_price=float(h),
+                            low_price=float(l),
+                        )
+                    )
+                bars.sort(key=lambda b: b.timestamp_unix)
+                return bars
+            except Exception as exc:
+                logger.debug("Yahoo intraday bar fetch on %s failed for %s: %s", host, symbol, exc)
+                continue
+        return []
 
     def get_eod_quote(self, symbol: str) -> EODQuote | None:
         clean_sym = symbol.strip().upper()

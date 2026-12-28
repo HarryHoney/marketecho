@@ -13,10 +13,11 @@ import (
 )
 
 // RedisDeduplicator implements Deduplicator backed by Redis Stack using
-// SETNX + TTL for SHA-256 exact keys and a sorted set (ZSET) scored by expiration
-// unix timestamp for active 64-bit SimHash fingerprints.
+// SHA-256 exact keys and a sorted set (ZSET) scored by expiration unix timestamp
+// for active 64-bit SimHash fingerprints.
 type RedisDeduplicator struct {
 	addr        string
+	password    string
 	ttl         time.Duration
 	maxDistance int
 	dialTimeout time.Duration
@@ -24,7 +25,7 @@ type RedisDeduplicator struct {
 
 const simhashZSetKey = "dedup:l1:simhash_zset"
 
-func NewRedisDeduplicator(host string, port string, ttl time.Duration) *RedisDeduplicator {
+func NewRedisDeduplicator(host string, port string, ttl time.Duration, password ...string) *RedisDeduplicator {
 	if host == "" {
 		host = "localhost"
 	}
@@ -34,8 +35,13 @@ func NewRedisDeduplicator(host string, port string, ttl time.Duration) *RedisDed
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
+	var pw string
+	if len(password) > 0 {
+		pw = password[0]
+	}
 	return &RedisDeduplicator{
 		addr:        net.JoinHostPort(host, port),
+		password:    pw,
 		ttl:         ttl,
 		maxDistance: DefaultSimHashMaxHammingDistance,
 		dialTimeout: 3 * time.Second,
@@ -57,8 +63,6 @@ func (r *RedisDeduplicator) IsDuplicate(ctx context.Context, key string) (bool, 
 	redisKey := "dedup:l1:sha256:" + key
 	ttlSeconds := strconv.Itoa(int(r.ttl.Seconds()))
 
-	// SET key 1 NX EX <ttlSeconds>
-	// Returns "OK" if set (new key), or "" (nil bulk string) if key already existed.
 	resp, err := r.execCommand(ctx, "SET", redisKey, "1", "NX", "EX", ttlSeconds)
 	if err != nil {
 		return false, err
@@ -66,15 +70,16 @@ func (r *RedisDeduplicator) IsDuplicate(ctx context.Context, key string) (bool, 
 	return resp == "", nil
 }
 
-func (r *RedisDeduplicator) IsArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
+func (r *RedisDeduplicator) CheckArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
 	shaKey := ComputeSHA256Key(article.GetTitle(), article.GetUrl())
+	redisKey := "dedup:l1:sha256:" + shaKey
 
-	// 1. Check exact SHA-256 via Redis SET NX EX
-	isExactDup, err := r.IsDuplicate(ctx, shaKey)
+	// 1. Read-only check for exact SHA-256 key (does NOT mark seen yet)
+	existsResp, err := r.execCommand(ctx, "EXISTS", redisKey)
 	if err != nil {
 		return false, "", err
 	}
-	if isExactDup {
+	if existsResp == "1" {
 		return true, "sha256", nil
 	}
 
@@ -85,13 +90,8 @@ func (r *RedisDeduplicator) IsArticleDuplicate(ctx context.Context, article *mod
 	}
 
 	nowUnix := time.Now().Unix()
-	expUnix := time.Now().Add(r.ttl).Unix()
-	ttlSeconds := strconv.Itoa(int(r.ttl.Seconds()))
-
-	// Prune expired SimHash entries: ZREMRANGEBYSCORE dedup:l1:simhash_zset -inf <nowUnix>
 	_, _ = r.execCommand(ctx, "ZREMRANGEBYSCORE", simhashZSetKey, "-inf", strconv.FormatInt(nowUnix, 10))
 
-	// Fetch active SimHash fingerprints: ZRANGE dedup:l1:simhash_zset 0 -1
 	existingHexList, err := r.execArrayCommand(ctx, "ZRANGE", simhashZSetKey, "0", "-1")
 	if err != nil {
 		return false, "", err
@@ -107,26 +107,71 @@ func (r *RedisDeduplicator) IsArticleDuplicate(ctx context.Context, article *mod
 		}
 	}
 
-	// Record this new SimHash fingerprint with score = expiration timestamp & refresh ZSET key TTL
-	simHex := fmt.Sprintf("%016x", sim)
-	_, _ = r.execCommand(ctx, "ZADD", simhashZSetKey, strconv.FormatInt(expUnix, 10), simHex)
-	_, _ = r.execCommand(ctx, "EXPIRE", simhashZSetKey, ttlSeconds)
-
 	return false, "", nil
 }
 
-func (r *RedisDeduplicator) dial(ctx context.Context) (net.Conn, error) {
+func (r *RedisDeduplicator) MarkArticleSeen(ctx context.Context, article *model.Article) error {
+	shaKey := ComputeSHA256Key(article.GetTitle(), article.GetUrl())
+	redisKey := "dedup:l1:sha256:" + shaKey
+	ttlSeconds := strconv.Itoa(int(r.ttl.Seconds()))
+
+	if _, err := r.execCommand(ctx, "SET", redisKey, "1", "EX", ttlSeconds); err != nil {
+		return err
+	}
+
+	sim := SimHash(article.GetTitle() + " " + article.GetDescription() + " " + article.GetContent())
+	if sim != 0 {
+		expUnix := time.Now().Add(r.ttl).Unix()
+		simHex := fmt.Sprintf("%016x", sim)
+		if _, err := r.execCommand(ctx, "ZADD", simhashZSetKey, strconv.FormatInt(expUnix, 10), simHex); err != nil {
+			return err
+		}
+		_, _ = r.execCommand(ctx, "EXPIRE", simhashZSetKey, ttlSeconds)
+	}
+	return nil
+}
+
+func (r *RedisDeduplicator) IsArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
+	isDup, reason, err := r.CheckArticleDuplicate(ctx, article)
+	if err != nil {
+		return false, "", err
+	}
+	if isDup {
+		if reason == "simhash" {
+			_ = r.MarkArticleSeen(ctx, article)
+		}
+		return true, reason, nil
+	}
+	if err := r.MarkArticleSeen(ctx, article); err != nil {
+		return false, "", err
+	}
+	return false, "", nil
+}
+
+func (r *RedisDeduplicator) dialAndAuth(ctx context.Context) (net.Conn, *bufio.Reader, error) {
 	d := net.Dialer{Timeout: r.dialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", r.addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(r.dialTimeout))
 	}
-	return conn, nil
+	reader := bufio.NewReader(conn)
+
+	if r.password != "" {
+		if err := writeRESPCommand(conn, "AUTH", r.password); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		if _, err := readRESPString(reader); err != nil {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("redis auth failed: %w", err)
+		}
+	}
+	return conn, reader, nil
 }
 
 func writeRESPCommand(w io.Writer, args ...string) error {
@@ -139,18 +184,7 @@ func writeRESPCommand(w io.Writer, args ...string) error {
 	return err
 }
 
-func (r *RedisDeduplicator) execCommand(ctx context.Context, args ...string) (string, error) {
-	conn, err := r.dial(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-
-	if err := writeRESPCommand(conn, args...); err != nil {
-		return "", err
-	}
-
-	reader := bufio.NewReader(conn)
+func readRESPString(reader *bufio.Reader) (string, error) {
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return "", err
@@ -185,8 +219,21 @@ func (r *RedisDeduplicator) execCommand(ctx context.Context, args ...string) (st
 	}
 }
 
+func (r *RedisDeduplicator) execCommand(ctx context.Context, args ...string) (string, error) {
+	conn, reader, err := r.dialAndAuth(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+
+	if err := writeRESPCommand(conn, args...); err != nil {
+		return "", err
+	}
+	return readRESPString(reader)
+}
+
 func (r *RedisDeduplicator) execArrayCommand(ctx context.Context, args ...string) ([]string, error) {
-	conn, err := r.dial(ctx)
+	conn, reader, err := r.dialAndAuth(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +243,6 @@ func (r *RedisDeduplicator) execArrayCommand(ctx context.Context, args ...string
 		return nil, err
 	}
 
-	reader := bufio.NewReader(conn)
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return nil, err

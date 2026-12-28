@@ -18,8 +18,12 @@ run-news-fetcher: proto
 
 .PHONY: test
 test:
-	cd news-fetcher && go test -v ./...
+	cd news-fetcher && go test -race -count=1 -v ./...
 	cd news-consumer && .venv/bin/pytest -v test_protobuf.py test_inference_and_sink.py test_semantic_cache_and_metrics.py test_eod_evaluator.py
+
+.PHONY: test-e2e
+test-e2e:
+	news-consumer/.venv/bin/pytest -v tests/test_consumer_e2e.py
 
 N ?= 10
 .PHONY: signals

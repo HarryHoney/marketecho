@@ -72,9 +72,9 @@ func main() {
 	for article := range normalisedNewsfeed {
 		fmt.Println("Received:", article.Title)
 
-		// L1 Deduplication check (Exact SHA-256 + 64-bit SimHash near-duplicate)
+		// 1. L1 Deduplication CHECK (read-only: does NOT mark seen until broker confirms!)
 		dedupCtx, dedupCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		isDup, reason, dedupErr := deduplicator.IsArticleDuplicate(dedupCtx, article)
+		isDup, reason, dedupErr := deduplicator.CheckArticleDuplicate(dedupCtx, article)
 		dedupCancel()
 		if dedupErr != nil {
 			log.Printf("Warning: L1 deduplication check failed (proceeding to publish): %v", dedupErr)
@@ -84,14 +84,23 @@ func main() {
 			continue
 		}
 
+		// 2. Publish with RabbitMQ publisher confirms + automatic reconnect
 		pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := pub.Publish(pubCtx, article)
 		pubCancel()
 		if err != nil {
 			metrics.IncPublishErrors()
-			log.Printf("Failed to publish article: %v", err)
+			log.Printf("Failed to publish article (NOT marking as seen so next poll retries): %v", err)
 			continue
 		}
+
+		// 3. Broker confirmed receipt -> NOW mark article as seen in L1 cache
+		markCtx, markCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if markErr := deduplicator.MarkArticleSeen(markCtx, article); markErr != nil {
+			log.Printf("Warning: failed to mark published article as seen in L1 cache: %v", markErr)
+		}
+		markCancel()
+
 		metrics.IncArticlesIngested()
 		fmt.Printf("Published article: %s (trace_id=%s)\n", article.Title, article.TraceId)
 	}
@@ -110,7 +119,8 @@ func initDeduplicator() dedup.Deduplicator {
 
 	redisHost := os.Getenv("REDIS_HOST")
 	redisPort := os.Getenv("REDIS_PORT")
-	redisDedup := dedup.NewRedisDeduplicator(redisHost, redisPort, ttl)
+	redisPassword := os.Getenv("REDIS_PASSWORD")
+	redisDedup := dedup.NewRedisDeduplicator(redisHost, redisPort, ttl, redisPassword)
 
 	pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

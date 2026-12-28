@@ -88,3 +88,38 @@ func TestInMemoryDeduplicator_HybridExactAndSimHash(t *testing.T) {
 		t.Fatalf("expected article to expire after TTL, but still marked duplicate")
 	}
 }
+
+func TestInMemoryDeduplicator_CheckDoesNotMarkSeenUntilConfirmed(t *testing.T) {
+	ctx := context.Background()
+	d := NewInMemoryDeduplicator(10 * time.Second)
+
+	art := &model.Article{
+		Id:      "retry-1",
+		Title:   "Broker Down Retry Test",
+		Content: "This article should stay eligible until RabbitMQ confirms receipt.",
+		Url:     "https://example.com/retry-1",
+	}
+
+	// Check without marking -> not duplicate
+	isDup, _, err := d.CheckArticleDuplicate(ctx, art)
+	if err != nil || isDup {
+		t.Fatalf("expected unique on first check, got isDup=%v err=%v", isDup, err)
+	}
+
+	// Simulate publish failure (MarkArticleSeen NOT called) -> second check must STILL be unique
+	isDup, _, err = d.CheckArticleDuplicate(ctx, art)
+	if err != nil || isDup {
+		t.Fatalf("expected still unique after failed publish, got isDup=%v err=%v", isDup, err)
+	}
+
+	// Simulate broker confirm -> mark seen
+	if err := d.MarkArticleSeen(ctx, art); err != nil {
+		t.Fatalf("MarkArticleSeen failed: %v", err)
+	}
+
+	// Now subsequent check MUST detect duplicate
+	isDup, reason, err := d.CheckArticleDuplicate(ctx, art)
+	if err != nil || !isDup || reason != "sha256" {
+		t.Fatalf("expected sha256 duplicate after MarkArticleSeen, got isDup=%v reason=%q err=%v", isDup, reason, err)
+	}
+}

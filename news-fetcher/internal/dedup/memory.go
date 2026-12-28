@@ -51,7 +51,7 @@ func (m *InMemoryDeduplicator) IsDuplicate(ctx context.Context, key string) (boo
 	return false, nil
 }
 
-func (m *InMemoryDeduplicator) IsArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
+func (m *InMemoryDeduplicator) CheckArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
 	if err := ctx.Err(); err != nil {
 		return false, "", err
 	}
@@ -64,27 +64,58 @@ func (m *InMemoryDeduplicator) IsArticleDuplicate(ctx context.Context, article *
 
 	m.evictExpiredLocked(now)
 
-	// 1. Exact SHA-256 check
 	if exp, exists := m.exactKeys[shaKey]; exists && now.Before(exp) {
 		return true, "sha256", nil
 	}
 
-	// 2. 64-bit SimHash near-duplicate check
 	if sim != 0 {
 		for _, entry := range m.simhashes {
 			if HammingDistance(sim, entry.hash) <= m.maxDistance {
-				// Also record the exact key so future identical polls hit O(1) exact cache
-				m.exactKeys[shaKey] = now.Add(m.ttl)
 				return true, "simhash", nil
 			}
 		}
+	}
+
+	return false, "", nil
+}
+
+func (m *InMemoryDeduplicator) MarkArticleSeen(ctx context.Context, article *model.Article) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	shaKey := ComputeSHA256Key(article.GetTitle(), article.GetUrl())
+	sim := SimHash(article.GetTitle() + " " + article.GetDescription() + " " + article.GetContent())
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.evictExpiredLocked(now)
+	m.exactKeys[shaKey] = now.Add(m.ttl)
+	if sim != 0 {
 		m.simhashes = append(m.simhashes, simhashEntry{
 			hash:      sim,
 			expiresAt: now.Add(m.ttl),
 		})
 	}
+	return nil
+}
 
-	m.exactKeys[shaKey] = now.Add(m.ttl)
+func (m *InMemoryDeduplicator) IsArticleDuplicate(ctx context.Context, article *model.Article) (bool, string, error) {
+	isDup, reason, err := m.CheckArticleDuplicate(ctx, article)
+	if err != nil {
+		return false, "", err
+	}
+	if isDup {
+		// Record exact key so repeated identical polls hit O(1) exact lookup
+		if reason == "simhash" {
+			_ = m.MarkArticleSeen(ctx, article)
+		}
+		return true, reason, nil
+	}
+	if err := m.MarkArticleSeen(ctx, article); err != nil {
+		return false, "", err
+	}
 	return false, "", nil
 }
 

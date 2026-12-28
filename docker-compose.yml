@@ -2,9 +2,12 @@ services:
   rabbitmq:
     image: rabbitmq:3-management-alpine
     container_name: marketecho-rabbitmq
+    hostname: rabbitmq
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
@@ -19,11 +22,12 @@ services:
     image: redis/redis-stack-server:latest
     container_name: marketecho-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     environment:
-      - REDIS_ARGS=--maxmemory 256mb --maxmemory-policy volatile-lru
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - REDIS_ARGS=${REDIS_ARGS:---maxmemory 256mb --maxmemory-policy volatile-lru}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$REDIS_PASSWORD\" ]; then redis-cli -a \"$REDIS_PASSWORD\" ping; else redis-cli ping; fi"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -35,7 +39,7 @@ services:
       dockerfile: news-fetcher/Dockerfile
     container_name: marketecho-fetcher
     ports:
-      - "2112:2112"
+      - "127.0.0.1:2112:2112"
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -49,6 +53,7 @@ services:
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:-guest}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - L1_DEDUP_TTL_SECONDS=${L1_DEDUP_TTL_SECONDS:-86400}
     restart: unless-stopped
 
@@ -58,7 +63,7 @@ services:
       dockerfile: news-consumer/Dockerfile
     container_name: marketecho-consumer
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./news-consumer/data:/app/news-consumer/data
     depends_on:
@@ -75,6 +80,11 @@ services:
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:-guest}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - L2_CACHE_TTL_SECONDS=${L2_CACHE_TTL_SECONDS:-43200}
+      - L2_CACHE_SIMILARITY_THRESHOLD=${L2_CACHE_SIMILARITY_THRESHOLD:-0.92}
       - ENABLE_EOD_SCHEDULER=${ENABLE_EOD_SCHEDULER:-true}
     restart: unless-stopped
+
+volumes:
+  rabbitmq_data:

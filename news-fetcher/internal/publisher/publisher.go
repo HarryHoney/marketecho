@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"news-fetcher/internal/model"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -31,15 +33,15 @@ type RabbitMQConfig struct {
 }
 
 type RabbitMQPublisher struct {
+	mu        sync.Mutex
+	cfg       RabbitMQConfig
 	conn      *amqp.Connection
 	ch        *amqp.Channel
 	queueName string
 }
 
-// NewRabbitMQPublisher connects to RabbitMQ and declares the durable topology:
-// 1. Durable Direct Dead-Letter Exchange (marketecho.dlx)
-// 2. Durable Dead-Letter Queue (news_articles_dlq) bound to marketecho.dlx
-// 3. Durable primary queue (news_articles_queue) with x-dead-letter-exchange and x-dead-letter-routing-key
+// NewRabbitMQPublisher connects to RabbitMQ, enables publisher confirms, and declares
+// the durable topology (DLX, DLQ, and primary queue).
 func NewRabbitMQPublisher(cfg RabbitMQConfig) (*RabbitMQPublisher, error) {
 	if cfg.DLXName == "" {
 		cfg.DLXName = DefaultDLXName
@@ -48,83 +50,107 @@ func NewRabbitMQPublisher(cfg RabbitMQConfig) (*RabbitMQPublisher, error) {
 		cfg.DLQName = DefaultDLQName
 	}
 
-	conn, err := amqp.Dial(cfg.ConnectionURL)
+	p := &RabbitMQPublisher{cfg: cfg}
+	if err := p.connectLocked(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *RabbitMQPublisher) connectLocked() error {
+	// Close any stale resources first
+	if p.ch != nil {
+		_ = p.ch.Close()
+		p.ch = nil
+	}
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn = nil
+	}
+
+	conn, err := amqp.Dial(p.cfg.ConnectionURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to RabbitMQ: %w", err)
+		return fmt.Errorf("failed to connect to RabbitMQ: %w", err)
 	}
 
 	ch, err := conn.Channel()
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("failed to open RabbitMQ channel: %w", err)
+		return fmt.Errorf("failed to open RabbitMQ channel: %w", err)
+	}
+
+	// Enable Publisher Confirms so Publish waits until RabbitMQ durably accepts each message
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return fmt.Errorf("failed to enable RabbitMQ publisher confirms: %w", err)
 	}
 
 	// 1. Declare Dead-Letter Exchange (DLX)
 	if err := ch.ExchangeDeclare(
-		cfg.DLXName, // name
-		"direct",    // type
-		true,        // durable
-		false,       // auto-deleted
-		false,       // internal
-		false,       // no-wait
-		nil,         // arguments
+		p.cfg.DLXName, // name
+		"direct",      // type
+		true,          // durable
+		false,         // auto-deleted
+		false,         // internal
+		false,         // no-wait
+		nil,           // arguments
 	); err != nil {
 		_ = ch.Close()
 		_ = conn.Close()
-		return nil, fmt.Errorf("failed to declare dead-letter exchange %s: %w", cfg.DLXName, err)
+		return fmt.Errorf("failed to declare dead-letter exchange %s: %w", p.cfg.DLXName, err)
 	}
 
 	// 2. Declare Dead-Letter Queue (DLQ)
 	if _, err := ch.QueueDeclare(
-		cfg.DLQName, // name
-		true,        // durable
-		false,       // delete when unused
-		false,       // exclusive
-		false,       // no-wait
-		nil,         // arguments
-	); err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("failed to declare dead-letter queue %s: %w", cfg.DLQName, err)
-	}
-
-	// 3. Bind DLQ to DLX
-	if err := ch.QueueBind(
-		cfg.DLQName, // queue name
-		cfg.DLQName, // routing key
-		cfg.DLXName, // exchange
-		false,       // no-wait
-		nil,         // arguments
-	); err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("failed to bind DLQ %s to DLX %s: %w", cfg.DLQName, cfg.DLXName, err)
-	}
-
-	// 4. Declare Durable Main Articles Queue wired to DLX
-	mainQueueArgs := amqp.Table{
-		"x-dead-letter-exchange":    cfg.DLXName,
-		"x-dead-letter-routing-key": cfg.DLQName,
-	}
-	q, err := ch.QueueDeclare(
-		cfg.QueueName, // name
+		p.cfg.DLQName, // name
 		true,          // durable
 		false,         // delete when unused
 		false,         // exclusive
 		false,         // no-wait
-		mainQueueArgs, // arguments
+		nil,           // arguments
+	); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return fmt.Errorf("failed to declare dead-letter queue %s: %w", p.cfg.DLQName, err)
+	}
+
+	// 3. Bind DLQ to DLX
+	if err := ch.QueueBind(
+		p.cfg.DLQName, // queue name
+		p.cfg.DLQName, // routing key
+		p.cfg.DLXName, // exchange
+		false,         // no-wait
+		nil,           // arguments
+	); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return fmt.Errorf("failed to bind DLQ %s to DLX %s: %w", p.cfg.DLQName, p.cfg.DLXName, err)
+	}
+
+	// 4. Declare Durable Main Articles Queue wired to DLX
+	mainQueueArgs := amqp.Table{
+		"x-dead-letter-exchange":    p.cfg.DLXName,
+		"x-dead-letter-routing-key": p.cfg.DLQName,
+	}
+	q, err := ch.QueueDeclare(
+		p.cfg.QueueName, // name
+		true,            // durable
+		false,           // delete when unused
+		false,           // exclusive
+		false,           // no-wait
+		mainQueueArgs,   // arguments
 	)
 	if err != nil {
 		_ = ch.Close()
 		_ = conn.Close()
-		return nil, fmt.Errorf("failed to declare durable queue %s: %w", cfg.QueueName, err)
+		return fmt.Errorf("failed to declare durable queue %s: %w", p.cfg.QueueName, err)
 	}
 
-	return &RabbitMQPublisher{
-		conn:      conn,
-		ch:        ch,
-		queueName: q.Name,
-	}, nil
+	p.conn = conn
+	p.ch = ch
+	p.queueName = q.Name
+	return nil
 }
 
 // PrepareArticleForPublish populates missing TraceId and PublishedAtUnix fields and marshals to Protobuf.
@@ -150,13 +176,14 @@ func GenerateW3CTraceID() string {
 	return fmt.Sprintf("00-%s-%s-01", hex.EncodeToString(traceBytes), hex.EncodeToString(spanBytes))
 }
 
-func (p *RabbitMQPublisher) Publish(ctx context.Context, article *model.Article) error {
-	payload, err := PrepareArticleForPublish(article)
-	if err != nil {
-		return fmt.Errorf("failed to marshal article to protobuf: %w", err)
+func (p *RabbitMQPublisher) publishOnceLocked(ctx context.Context, article *model.Article, payload []byte) error {
+	if p.conn == nil || p.conn.IsClosed() || p.ch == nil || p.ch.IsClosed() {
+		if err := p.connectLocked(); err != nil {
+			return err
+		}
 	}
 
-	return p.ch.PublishWithContext(
+	confirm, err := p.ch.PublishWithDeferredConfirmWithContext(
 		ctx,
 		"",          // default exchange
 		p.queueName, // routing key
@@ -173,19 +200,62 @@ func (p *RabbitMQPublisher) Publish(ctx context.Context, article *model.Article)
 			Body: payload,
 		},
 	)
+	if err != nil {
+		return err
+	}
+	if confirm == nil {
+		return fmt.Errorf("broker confirmation handle was nil")
+	}
+
+	acked, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return fmt.Errorf("waiting for RabbitMQ publisher confirm failed: %w", err)
+	}
+	if !acked {
+		return fmt.Errorf("RabbitMQ negatively acknowledged (NACK) message %s", article.GetId())
+	}
+	return nil
+}
+
+// Publish marshals the article and publishes it with RabbitMQ publisher confirms.
+// If the connection/channel dropped, it automatically reconnects and retries once.
+func (p *RabbitMQPublisher) Publish(ctx context.Context, article *model.Article) error {
+	payload, err := PrepareArticleForPublish(article)
+	if err != nil {
+		return fmt.Errorf("failed to marshal article to protobuf: %w", err)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	err = p.publishOnceLocked(ctx, article, payload)
+	if err == nil {
+		return nil
+	}
+
+	log.Printf("RabbitMQ publish error (%v); attempting automatic reconnect and retry...", err)
+	if reconnErr := p.connectLocked(); reconnErr != nil {
+		return fmt.Errorf("publish failed (%w) and reconnect failed (%v)", err, reconnErr)
+	}
+	return p.publishOnceLocked(ctx, article, payload)
 }
 
 func (p *RabbitMQPublisher) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	var firstErr error
 	if p.ch != nil {
 		if err := p.ch.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		p.ch = nil
 	}
 	if p.conn != nil {
 		if err := p.conn.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		p.conn = nil
 	}
 	return firstErr
 }

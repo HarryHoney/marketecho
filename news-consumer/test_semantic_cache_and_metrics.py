@@ -203,3 +203,51 @@ def test_generic_industry_and_multi_sector_edge_cases(tmp_path):
     assert lines[1]["company_name"] == "INDUSTRY-WIDE (Energy, Airlines, Retail)"
     assert lines[1]["sectors"] == ["Energy", "Airlines", "Retail"]
 
+
+def test_sqlite_sink_idempotent_blocks_duplicate_rows(tmp_path):
+    db_path = tmp_path / "market_signals.db"
+    sink = SQLiteSinkAdapter(db_path=db_path)
+
+    article = article_pb2.Article(
+        id="dup-1",
+        title="Apple Announces New M5 MacBook",
+        source="CNBC",
+        url="https://cnbc.com/apple-m5",
+    )
+    signal = MarketSignalSchema(
+        companies=["Apple Inc."],
+        tickers=["AAPL"],
+        sectors=["Technology"],
+        index_identifiers=["NASDAQ-100"],
+        sentiment=SentimentEnum.BULLISH,
+        sentiment_score=0.80,
+        confidence=0.90,
+        reasoning="Strong product cycle.",
+    )
+
+    _, first_inserted = sink.save_idempotent(article, signal)
+    _, second_inserted = sink.save_idempotent(article, signal)
+    assert first_inserted is True
+    assert second_inserted is False
+
+    with sqlite3.connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM market_signals").fetchone()[0]
+    assert count == 1
+
+
+def test_redis_hnsw_below_threshold_does_not_fall_through_to_scan(mocker):
+    from consumer.adapters.redis_vector_cache import RedisVectorSemanticCache
+
+    fake_redis = mocker.MagicMock()
+    # FT.INFO succeeds so _ft_available=True
+    fake_redis.execute_command.side_effect = [
+        {"index_name": "idx:marketecho_l2_vec"},
+        [1, b"cache:l2:vec:abc", [b"vector_distance", b"0.40", b"signal_json", b"{}"]],
+    ]
+
+    cache = RedisVectorSemanticCache(redis_client=fake_redis, embedder=FakeSemanticEmbedder())
+    result = cache.lookup("NVIDIA GPU news", threshold=0.92)
+    assert result is None
+    # Crucial: scan_iter MUST NOT be called when FT.SEARCH succeeded with below-threshold match
+    fake_redis.scan_iter.assert_not_called()
+

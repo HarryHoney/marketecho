@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Phase 5: End-of-Day (EOD) Stock Performance & Signal Validation Service.
+Phase 5 (v2): Post-Signal Intraday & EOD Stock Performance Evaluator.
 
-Evaluates analyzed news signals stored in `market_signals.db` against actual
-End-of-Day stock/ETF/index market performance from Yahoo Finance, populates
-the EOD performance columns in SQLite, and dispatches a Matched vs. Missed
-EOD Scorecard to Discord.
+Evaluates analyzed news signals stored in `market_signals.db` STRICTLY from the
+first 5-minute price bar AT OR AFTER `processed_at_unix` (when the signal was
+produced — eliminating lookahead bias and weekend-vs-Friday scoring bugs).
+
+Stores results in the dedicated `signal_evaluations` table (one row per signal,
+symbol, and window: `60m` and `eod`), and compares directional accuracy against:
+  1. A naive `always_up` baseline.
+  2. Benchmark `SPY` return over the exact same time window (`excess_return_pct`).
 
 Usage:
-  python3 news-consumer/evaluate_eod.py                # Evaluate & send Discord scorecard (if webhook set)
-  python3 news-consumer/evaluate_eod.py -n 20          # Evaluate latest 20 rows
-  python3 news-consumer/evaluate_eod.py --only-new     # Only evaluate unevaluated rows
+  python3 news-consumer/evaluate_eod.py                # Evaluate & send Discord scorecard
+  python3 news-consumer/evaluate_eod.py -n 20          # Evaluate latest 20 signals
+  python3 news-consumer/evaluate_eod.py --only-new     # Only evaluate signals without rows
 """
 from __future__ import annotations
 
@@ -18,7 +22,6 @@ import argparse
 import datetime
 import json
 import logging
-import os
 import sqlite3
 import sys
 import threading
@@ -28,97 +31,110 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
-from consumer.adapters.discord_adapter import DiscordWebhookAdapter, create_notifier_from_env
+from consumer.adapters.discord_adapter import create_notifier_from_env
 from consumer.adapters.market_data_adapter import (
     YahooFinanceMarketDataAdapter,
+    classify_direction,
     resolve_market_symbol,
 )
-from consumer.ports.market_data import EODQuote, MarketDataPort
+from consumer.adapters.sink_adapter import SQLiteSinkAdapter
+from consumer.ports.market_data import MarketDataPort, PriceBar, WindowMove
 from consumer.ports.notifier import NotificationPort
 from query_signals import resolve_db_path
 
 logger = logging.getLogger("eod-evaluator")
 US_EASTERN_TZ = ZoneInfo("America/New_York")
+EVALUATION_WINDOWS: tuple[tuple[str, int | None], ...] = (
+    ("60m", 3600),
+    ("eod", None),
+)
 
 
 def ensure_eod_columns(db_path: Path) -> None:
-    with sqlite3.connect(db_path) as conn:
-        existing_cols = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(market_signals)").fetchall()
-        }
-        migrations = [
-            ("company_name", "TEXT DEFAULT ''"),
-            ("companies_json", "TEXT DEFAULT '[]'"),
-            ("sector", "TEXT DEFAULT ''"),
-            ("sectors_json", "TEXT DEFAULT '[]'"),
-            ("index_identifier", "TEXT DEFAULT ''"),
-            ("index_identifiers_json", "TEXT DEFAULT '[]'"),
-            ("evaluated_symbol", "TEXT DEFAULT ''"),
-            ("price_open", "REAL DEFAULT 0.0"),
-            ("eod_close_price", "REAL DEFAULT 0.0"),
-            ("actual_change_pct", "REAL DEFAULT 0.0"),
-            ("actual_direction", "TEXT DEFAULT ''"),
-            ("prediction_outcome", "TEXT DEFAULT ''"),
-            ("performance_summary", "TEXT DEFAULT ''"),
-            ("evaluated_at_unix", "INTEGER DEFAULT 0"),
-        ]
-        for col_name, col_def in migrations:
-            if col_name not in existing_cols:
-                conn.execute(
-                    f"ALTER TABLE market_signals ADD COLUMN {col_name} {col_def}"
-                )
-        conn.commit()
+    """Ensures both legacy market_signals columns and the signal_evaluations table exist."""
+    SQLiteSinkAdapter(db_path=db_path)
 
 
-def evaluate_prediction_accuracy(
-    sentiment: str,
-    sentiment_score: float,
-    quote: EODQuote,
-    display_symbol: str,
-) -> tuple[str, str]:
+def compute_post_signal_move(
+    symbol: str,
+    bars: list[PriceBar],
+    after_unix: int,
+    window_label: str,
+    window_seconds: int | None = None,
+) -> WindowMove | None:
     """
-    Compares our AI-extracted sentiment ('BULLISH', 'BEARISH', 'NEUTRAL')
-    against the actual EOD market move (`quote.change_pct` and `quote.direction`).
-    Returns (prediction_outcome, performance_summary).
+    Computes the price move strictly AFTER `after_unix`:
+    - Entry: first bar whose timestamp_unix >= after_unix (open price).
+    - Exit:
+      * For `60m`: first bar >= entry_time + 3600s (or last bar of that same session).
+      * For `eod`: last bar of the entry bar's US/Eastern trading date.
+    Returns None if no post-signal bar exists yet (e.g., weekend or pre-open news).
     """
+    if not bars:
+        return None
+
+    post_bars = [b for b in bars if b.timestamp_unix >= after_unix]
+    if not post_bars:
+        return None
+
+    entry_bar = post_bars[0]
+    if entry_bar.open_price <= 0:
+        return None
+
+    entry_date_et = datetime.datetime.fromtimestamp(
+        entry_bar.timestamp_unix, tz=datetime.timezone.utc
+    ).astimezone(US_EASTERN_TZ).date()
+
+    same_session_bars = [
+        b
+        for b in post_bars
+        if datetime.datetime.fromtimestamp(
+            b.timestamp_unix, tz=datetime.timezone.utc
+        ).astimezone(US_EASTERN_TZ).date()
+        == entry_date_et
+    ]
+    if not same_session_bars:
+        return None
+
+    if window_seconds is None:
+        exit_bar = same_session_bars[-1]
+    else:
+        target_exit = entry_bar.timestamp_unix + window_seconds
+        candidates = [b for b in same_session_bars if b.timestamp_unix >= target_exit]
+        if not candidates:
+            # Window has not elapsed yet in this trading session
+            return None
+        exit_bar = candidates[0]
+
+    ret_pct = ((exit_bar.close_price - entry_bar.open_price) / entry_bar.open_price) * 100.0
+    return WindowMove(
+        symbol=symbol,
+        window_label=window_label,
+        entry_time_unix=entry_bar.timestamp_unix,
+        entry_price=round(entry_bar.open_price, 2),
+        exit_time_unix=exit_bar.timestamp_unix,
+        exit_price=round(exit_bar.close_price, 2),
+        return_pct=round(ret_pct, 2),
+        direction=classify_direction(ret_pct),
+    )
+
+
+def score_direction(sentiment: str, direction: str) -> str:
+    """Scores a predicted sentiment against an actual price direction."""
     sent = (sentiment or "NEUTRAL").strip().upper()
-    direction = quote.direction
-    pct = quote.change_pct
-
     if sent == "BULLISH":
         if direction == "UP":
-            outcome = "ACCURATE"
-            verdict = f"Aligned with BULLISH signal ({sentiment_score:+.2f})"
-        elif direction == "DOWN":
-            outcome = "DIVERGENT"
-            verdict = f"Diverged from BULLISH signal ({sentiment_score:+.2f})"
-        else:
-            outcome = "FLAT_MARKET"
-            verdict = f"Market flat despite BULLISH signal ({sentiment_score:+.2f})"
-    elif sent == "BEARISH":
+            return "ACCURATE"
         if direction == "DOWN":
-            outcome = "ACCURATE"
-            verdict = f"Aligned with BEARISH signal ({sentiment_score:+.2f})"
-        elif direction == "UP":
-            outcome = "DIVERGENT"
-            verdict = f"Diverged from BEARISH signal ({sentiment_score:+.2f})"
-        else:
-            outcome = "FLAT_MARKET"
-            verdict = f"Market flat despite BEARISH signal ({sentiment_score:+.2f})"
-    else:  # NEUTRAL
-        if direction == "FLAT":
-            outcome = "ACCURATE"
-            verdict = "Aligned with NEUTRAL signal (flat session)"
-        else:
-            outcome = "NEUTRAL_BASELINE"
-            verdict = f"Market moved {direction} ({pct:+.2f}%) on NEUTRAL signal"
-
-    summary = (
-        f"{display_symbol} closed at {quote.close_price:.2f} {quote.currency} "
-        f"({pct:+.2f}% vs open {quote.open_price:.2f} on {quote.trading_date}) — {verdict}"
-    )
-    return outcome, summary
+            return "DIVERGENT"
+        return "FLAT_MARKET"
+    if sent == "BEARISH":
+        if direction == "DOWN":
+            return "ACCURATE"
+        if direction == "UP":
+            return "DIVERGENT"
+        return "FLAT_MARKET"
+    return "ACCURATE" if direction == "FLAT" else "NEUTRAL_BASELINE"
 
 
 def run_eod_evaluation(
@@ -129,17 +145,21 @@ def run_eod_evaluation(
     force_all: bool = True,
 ) -> list[dict]:
     """
-    Ensures the SQLite schema has the Phase 5 EOD columns, fetches EOD quotes for
-    each analyzed signal's tickers (or benchmark index), updates the database rows,
-    and optionally sends the EOD scorecard to Discord.
+    Evaluates analyzed signals in `market_signals` strictly on post-signal 5m bars
+    for both `60m` and `eod` windows, computes SPY excess return and `always_up`
+    baseline outcomes, and upserts rows into `signal_evaluations`.
     """
     ensure_eod_columns(db_path)
 
     adapter = market_data or YahooFinanceMarketDataAdapter()
     now_unix = int(time.time())
 
-    with sqlite3.connect(db_path) as conn:
+    # Pre-fetch SPY bars once for benchmark excess-return comparison
+    spy_bars = adapter.get_intraday_bars("SPY", interval="5m", range_str="5d")
+
+    with sqlite3.connect(db_path, timeout=10.0) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
         if force_all:
             rows = conn.execute(
                 "SELECT * FROM market_signals ORDER BY id DESC LIMIT ?",
@@ -159,6 +179,10 @@ def run_eod_evaluation(
         for r in rows:
             row_dict = dict(r)
             row_id = row_dict["id"]
+            processed_at = int(row_dict.get("processed_at_unix") or 0)
+            if processed_at <= 0:
+                continue
+
             tickers = json.loads(row_dict.get("tickers_json") or "[]")
             indices = json.loads(row_dict.get("index_identifiers_json") or "[]")
             if not indices and row_dict.get("index_identifier"):
@@ -169,66 +193,149 @@ def run_eod_evaluation(
                 ]
 
             yf_symbol, display_symbol = resolve_market_symbol(tickers, indices)
-            quote = adapter.get_eod_quote(yf_symbol)
-            if quote is None and yf_symbol != "^GSPC":
-                # Fallback to S&P 500 benchmark if a niche/private ticker has no public quote
-                quote = adapter.get_eod_quote("^GSPC")
-                if quote is not None:
-                    display_symbol = f"S&P 500 Benchmark (^GSPC, fallback for {yf_symbol})"
+            bars = adapter.get_intraday_bars(yf_symbol, interval="5m", range_str="5d")
+            if not bars and yf_symbol != "SPY":
+                bars = spy_bars
+                if bars:
+                    display_symbol = f"SPY (fallback for {yf_symbol})"
 
-            if quote is None:
-                continue
-
-            sentiment = row_dict.get("sentiment") or "NEUTRAL"
+            sentiment = (row_dict.get("sentiment") or "NEUTRAL").strip().upper()
             sentiment_score = float(row_dict.get("sentiment_score") or 0.0)
-            outcome, summary = evaluate_prediction_accuracy(
-                sentiment=sentiment,
-                sentiment_score=sentiment_score,
-                quote=quote,
-                display_symbol=display_symbol,
-            )
 
-            conn.execute(
-                """
-                UPDATE market_signals
-                SET evaluated_symbol = ?,
-                    price_open = ?,
-                    eod_close_price = ?,
-                    actual_change_pct = ?,
-                    actual_direction = ?,
-                    prediction_outcome = ?,
-                    performance_summary = ?,
-                    evaluated_at_unix = ?
-                WHERE id = ?
-                """,
-                (
-                    display_symbol,
-                    quote.open_price,
-                    quote.close_price,
-                    quote.change_pct,
-                    quote.direction,
-                    outcome,
-                    summary,
-                    now_unix,
-                    row_id,
-                ),
-            )
+            eod_move: WindowMove | None = None
+            eod_outcome = ""
+            eod_summary = ""
+            eod_spy_ret: float | None = None
+            eod_excess_ret: float | None = None
 
-            updated_records.append(
-                {
-                    "id": row_id,
-                    "title": row_dict.get("title"),
-                    "sentiment": sentiment,
-                    "sentiment_score": round(sentiment_score, 2),
-                    "evaluated_symbol": display_symbol,
-                    "price_open": quote.open_price,
-                    "eod_close_price": quote.close_price,
-                    "actual_change_pct": quote.change_pct,
-                    "actual_direction": quote.direction,
-                    "prediction_outcome": outcome,
-                    "performance_summary": summary,
-                }
-            )
+            for window_label, window_secs in EVALUATION_WINDOWS:
+                move = compute_post_signal_move(
+                    symbol=display_symbol,
+                    bars=bars,
+                    after_unix=processed_at,
+                    window_label=window_label,
+                    window_seconds=window_secs,
+                )
+                if move is None:
+                    continue
+
+                spy_move = compute_post_signal_move(
+                    symbol="SPY",
+                    bars=spy_bars,
+                    after_unix=processed_at,
+                    window_label=window_label,
+                    window_seconds=window_secs,
+                )
+                spy_ret = spy_move.return_pct if spy_move is not None else None
+                excess_ret = round(move.return_pct - spy_ret, 2) if spy_ret is not None else None
+
+                outcome = score_direction(sentiment, move.direction)
+                baseline_up = score_direction("BULLISH", move.direction)
+
+                conn.execute(
+                    """
+                    INSERT INTO signal_evaluations (
+                        signal_id, symbol, window_label,
+                        entry_time_unix, entry_price, exit_time_unix, exit_price,
+                        return_pct, spy_return_pct, excess_return_pct,
+                        actual_direction, sentiment, outcome, baseline_up_outcome,
+                        evaluated_at_unix
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(signal_id, symbol, window_label) DO UPDATE SET
+                        entry_time_unix = excluded.entry_time_unix,
+                        entry_price = excluded.entry_price,
+                        exit_time_unix = excluded.exit_time_unix,
+                        exit_price = excluded.exit_price,
+                        return_pct = excluded.return_pct,
+                        spy_return_pct = excluded.spy_return_pct,
+                        excess_return_pct = excluded.excess_return_pct,
+                        actual_direction = excluded.actual_direction,
+                        sentiment = excluded.sentiment,
+                        outcome = excluded.outcome,
+                        baseline_up_outcome = excluded.baseline_up_outcome,
+                        evaluated_at_unix = excluded.evaluated_at_unix
+                    """,
+                    (
+                        row_id,
+                        display_symbol,
+                        window_label,
+                        move.entry_time_unix,
+                        move.entry_price,
+                        move.exit_time_unix,
+                        move.exit_price,
+                        move.return_pct,
+                        spy_ret,
+                        excess_ret,
+                        move.direction,
+                        sentiment,
+                        outcome,
+                        baseline_up,
+                        now_unix,
+                    ),
+                )
+
+                if window_label == "eod":
+                    eod_move = move
+                    eod_outcome = outcome
+                    eod_spy_ret = spy_ret
+                    eod_excess_ret = excess_ret
+                    entry_dt = datetime.datetime.fromtimestamp(
+                        move.entry_time_unix, tz=datetime.timezone.utc
+                    ).astimezone(US_EASTERN_TZ).strftime("%Y-%m-%d %H:%M ET")
+                    spy_text = (
+                        f" | SPY: {spy_ret:+.2f}% (excess {excess_ret:+.2f}%)"
+                        if spy_ret is not None and excess_ret is not None
+                        else ""
+                    )
+                    eod_summary = (
+                        f"{display_symbol} {move.entry_price:.2f} -> {move.exit_price:.2f} "
+                        f"({move.return_pct:+.2f}% from {entry_dt}){spy_text} — [{outcome}]"
+                    )
+
+            if eod_move is not None:
+                conn.execute(
+                    """
+                    UPDATE market_signals
+                    SET evaluated_symbol = ?,
+                        price_open = ?,
+                        eod_close_price = ?,
+                        actual_change_pct = ?,
+                        actual_direction = ?,
+                        prediction_outcome = ?,
+                        performance_summary = ?,
+                        evaluated_at_unix = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        display_symbol,
+                        eod_move.entry_price,
+                        eod_move.exit_price,
+                        eod_move.return_pct,
+                        eod_move.direction,
+                        eod_outcome,
+                        eod_summary,
+                        now_unix,
+                        row_id,
+                    ),
+                )
+                updated_records.append(
+                    {
+                        "id": row_id,
+                        "title": row_dict.get("title"),
+                        "sentiment": sentiment,
+                        "sentiment_score": round(sentiment_score, 2),
+                        "evaluated_symbol": display_symbol,
+                        "price_open": eod_move.entry_price,
+                        "eod_close_price": eod_move.exit_price,
+                        "actual_change_pct": eod_move.return_pct,
+                        "spy_return_pct": eod_spy_ret,
+                        "excess_return_pct": eod_excess_ret,
+                        "actual_direction": eod_move.direction,
+                        "prediction_outcome": eod_outcome,
+                        "baseline_up_outcome": score_direction("BULLISH", eod_move.direction),
+                        "performance_summary": eod_summary,
+                    }
+                )
         conn.commit()
 
     if notifier is not None and updated_records:
@@ -243,8 +350,8 @@ def seconds_until_next_us_market_close(
     close_minute_et: int = 15,
 ) -> float:
     """
-    Calculates the number of seconds until the next US market close evaluation window
-    (default 16:15 America/New_York, Monday-Friday, 15 minutes after the 4:00 PM closing bell).
+    Calculates seconds until the next US market close evaluation window
+    (default 16:15 America/New_York, Monday-Friday).
     """
     current_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)
     now_et = current_utc.astimezone(US_EASTERN_TZ)
@@ -258,7 +365,6 @@ def seconds_until_next_us_market_close(
     if now_et >= target_et:
         target_et += datetime.timedelta(days=1)
 
-    # Skip Saturday (5) and Sunday (6)
     while target_et.weekday() >= 5:
         target_et += datetime.timedelta(days=1)
 
@@ -269,11 +375,6 @@ def start_us_market_close_scheduler(
     db_path: Path,
     notifier: NotificationPort | None = None,
 ) -> threading.Thread:
-    """
-    Starts a background daemon thread that sleeps until 16:15 US/Eastern (Mon-Fri),
-    runs the EOD stock evaluation against all signals in SQLite, and posts the
-    Matched vs. Missed scorecard to Discord.
-    """
     active_notifier = notifier or create_notifier_from_env()
 
     def _scheduler_loop() -> None:
@@ -290,17 +391,16 @@ def start_us_market_close_scheduler(
             )
             time.sleep(wait_sec)
             try:
-                logger.info("US Market Close bell reached — running EOD signal evaluation...")
+                logger.info("US Market Close bell reached — running post-signal EOD evaluation...")
                 records = run_eod_evaluation(
                     db_path=db_path,
                     notifier=active_notifier,
                     limit=100,
                     force_all=False,
                 )
-                logger.info("Completed scheduled US Market Close EOD evaluation (%d signals).", len(records))
+                logger.info("Completed scheduled EOD evaluation (%d signals).", len(records))
             except Exception as exc:
                 logger.error("Scheduled EOD evaluation failed: %s", exc)
-            # Sleep 60s to avoid re-triggering within the same minute
             time.sleep(60)
 
     thread = threading.Thread(target=_scheduler_loop, name="us-market-close-eod", daemon=True)
@@ -314,31 +414,12 @@ def main() -> None:
         load_dotenv(dotenv_path=repo_env, override=True)
 
     parser = argparse.ArgumentParser(
-        description="Evaluate analyzed news signals against actual End-of-Day stock/index market data."
+        description="Evaluate analyzed news signals on post-signal 5m bars (+60m & EOD) vs SPY and always-up baseline."
     )
-    parser.add_argument(
-        "-n",
-        "--limit",
-        type=int,
-        default=50,
-        help="Maximum number of latest signals to evaluate (default: 50).",
-    )
-    parser.add_argument(
-        "--only-new",
-        action="store_true",
-        help="Only evaluate rows that have not been evaluated yet.",
-    )
-    parser.add_argument(
-        "--no-discord",
-        action="store_true",
-        help="Skip sending the EOD scorecard to Discord even if DISCORD_WEBHOOK_URL is set.",
-    )
-    parser.add_argument(
-        "--db",
-        type=str,
-        default=None,
-        help="Optional custom path to market_signals.db.",
-    )
+    parser.add_argument("-n", "--limit", type=int, default=50, help="Max latest signals to evaluate.")
+    parser.add_argument("--only-new", action="store_true", help="Only evaluate unevaluated signals.")
+    parser.add_argument("--no-discord", action="store_true", help="Skip sending Discord scorecard.")
+    parser.add_argument("--db", type=str, default=None, help="Custom path to market_signals.db.")
     args = parser.parse_args()
 
     db_path = resolve_db_path(args.db)
@@ -354,26 +435,22 @@ def main() -> None:
         force_all=not args.only_new,
     )
 
-    matched = [r for r in results if r["prediction_outcome"] == "ACCURATE" and r["sentiment"] in ("BULLISH", "BEARISH")]
-    missed = [r for r in results if r["prediction_outcome"] == "DIVERGENT"]
-    directional_total = len(matched) + len(missed)
-    win_rate = (len(matched) / directional_total * 100.0) if directional_total > 0 else 0.0
+    directional = [r for r in results if r["sentiment"] in ("BULLISH", "BEARISH")]
+    matched = [r for r in directional if r["prediction_outcome"] == "ACCURATE"]
+    missed = [r for r in directional if r["prediction_outcome"] == "DIVERGENT"]
+    base_up_hits = [r for r in directional if r["baseline_up_outcome"] == "ACCURATE"]
+    denom = len(matched) + len(missed)
+    win_rate = (len(matched) / denom * 100.0) if denom > 0 else 0.0
+    base_rate = (len(base_up_hits) / denom * 100.0) if denom > 0 else 0.0
 
     print(
-        f"=== Evaluated {len(results)} Market Signal(s) | "
-        f"Directional Win Rate: {win_rate:.1f}% ({len(matched)} Matched / {len(missed)} Missed) ===\n"
+        f"=== Evaluated {len(results)} Post-Signal EOD Record(s) | "
+        f"Model: {win_rate:.1f}% ({len(matched)}/{denom}) vs Always-Up Baseline: {base_rate:.1f}% ===\n"
     )
     for item in results:
         print(f"[{item['id']}] {item['title']}")
-        print(
-            f"    Predicted Signal : {item['sentiment']} ({item['sentiment_score']:+.2f})"
-        )
-        print(
-            f"    EOD Market Move  : {item['evaluated_symbol']} | "
-            f"Open: {item['price_open']:.2f} -> Close: {item['eod_close_price']:.2f} "
-            f"({item['actual_change_pct']:+.2f}%, {item['actual_direction']})"
-        )
-        print(f"    Outcome          : [{item['prediction_outcome']}] {item['performance_summary']}")
+        print(f"    Predicted : {item['sentiment']} ({item['sentiment_score']:+.2f})")
+        print(f"    Result    : {item['performance_summary']}")
         print("-" * 88)
 
 

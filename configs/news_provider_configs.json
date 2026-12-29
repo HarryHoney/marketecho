@@ -16,7 +16,7 @@
             "query_params": {
                 "country": "us,gb,in",
                 "language": "en",
-                "category": "breaking,business,politics,technology,science"
+                "category": "business"
             }
         }
     ]

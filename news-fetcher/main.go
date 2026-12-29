@@ -221,6 +221,6 @@ func fetchFromNewsDataIO(ctx context.Context, configs *dao.NewsProviderConfigs, 
 			QUERY:  fmt.Sprintf("country=%s&language=%s&category=%s", config.QueryParams.Country, config.QueryParams.Language, config.QueryParams.Category),
 		}
 		wg.Add(1)
-		go fetcher.StartFetching(ctx, p, 10*time.Second, normalisedNewsfeed, wg)
+		go fetcher.StartFetching(ctx, p, 5*time.Minute, normalisedNewsfeed, wg)
 	}
 }

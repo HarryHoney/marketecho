@@ -78,18 +78,24 @@ def create_inference_adapter(gemini_api_key: str | None = None) -> InferencePort
         logger.info("Using local OllamaAdapter (LLM_PROVIDER=ollama)")
         return OllamaAdapter()
 
+    def _parse_fallbacks() -> list[str]:
+        raw = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemma-4-31b-it")
+        return [m.strip() for m in raw.split(",") if m.strip()]
+
     if provider_choice == "gemini":
         if not resolved_key:
             raise ValueError("LLM_PROVIDER=gemini requires GEMINI_API_KEY to be set.")
-        model_name = os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
-        logger.info("Using GeminiAdapter (model=%s)", model_name)
-        return GeminiAdapter(api_key=resolved_key, model_name=model_name)
+        model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        fallbacks = _parse_fallbacks()
+        logger.info("Using GeminiAdapter (model=%s, fallbacks=%s)", model_name, fallbacks)
+        return GeminiAdapter(api_key=resolved_key, model_name=model_name, fallback_models=fallbacks)
 
     # Auto-detect mode
     if resolved_key:
-        model_name = os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
-        logger.info("Auto-detected GEMINI_API_KEY; using singleton GeminiAdapter (model=%s)", model_name)
-        return GeminiAdapter(api_key=resolved_key, model_name=model_name)
+        model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        fallbacks = _parse_fallbacks()
+        logger.info("Auto-detected GEMINI_API_KEY; using singleton GeminiAdapter (model=%s, fallbacks=%s)", model_name, fallbacks)
+        return GeminiAdapter(api_key=resolved_key, model_name=model_name, fallback_models=fallbacks)
 
     logger.info("No GEMINI_API_KEY found; auto-falling back to local OllamaAdapter")
     return OllamaAdapter()

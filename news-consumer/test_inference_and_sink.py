@@ -175,6 +175,50 @@ def test_composite_sink_persists_to_sqlite_and_jsonl(tmp_path):
     assert rows[0][3] == "BULLISH"
 
 
+def test_gemini_adapter_skips_retries_on_per_day_quota_and_falls_back(mocker):
+    mock_client = mocker.MagicMock()
+
+    valid_json = json.dumps(
+        {
+            "companies": ["NVIDIA Corporation"],
+            "tickers": ["NVDA"],
+            "sectors": ["Semiconductors"],
+            "index_identifiers": ["SOX"],
+            "sentiment": "BULLISH",
+            "sentiment_score": 0.85,
+            "confidence": 0.92,
+            "reasoning": "Fallback model succeeded.",
+        }
+    )
+    mock_response = mocker.MagicMock()
+    mock_response.parsed = None
+    mock_response.text = valid_json
+
+    mock_client.models.generate_content.side_effect = [
+        RuntimeError("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier limit: 500"),
+        mock_response,
+    ]
+
+    sleep_calls = []
+    adapter = GeminiAdapter(
+        api_key="test-key",
+        model_name="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite", "gemma-4-31b-it"],
+        max_retries=3,
+        base_delay_seconds=1.0,
+        client=mock_client,
+        sleep_fn=lambda d: sleep_calls.append(d),
+    )
+
+    result = adapter.extract_signal("NVIDIA launches next-gen AI chips.")
+    assert result.tickers == ["NVDA"]
+    # Crucial: zero sleeps on PerDay quota error, jumped straight to fallback model!
+    assert sleep_calls == []
+    assert mock_client.models.generate_content.call_count == 2
+    assert mock_client.models.generate_content.call_args_list[0].kwargs["model"] == "gemini-3.5-flash-lite"
+    assert mock_client.models.generate_content.call_args_list[1].kwargs["model"] == "gemini-3.1-flash-lite"
+
+
 def test_auto_detect_inference_factory(monkeypatch, mocker):
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

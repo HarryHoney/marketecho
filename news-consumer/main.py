@@ -42,10 +42,11 @@ ENV_FILE = REPO_ROOT / ".env"
 
 
 def _load_env() -> None:
+    # Never override explicit environment variables (e.g. RABBITMQ_HOST=rabbitmq in Docker Compose)
     if ENV_FILE.exists():
-        load_dotenv(dotenv_path=ENV_FILE, override=True)
+        load_dotenv(dotenv_path=ENV_FILE, override=False)
     else:
-        load_dotenv(override=True)
+        load_dotenv(override=False)
 
 
 def get_gemini_api_key() -> str:

@@ -38,7 +38,7 @@ def fetch_last_n_signals(db_path: Path, limit: int) -> list[dict]:
     if not db_path.exists():
         return []
 
-    with sqlite3.connect(db_path) as conn:
+    def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         conn.row_factory = sqlite3.Row
         existing_cols = {
             row["name"]
@@ -46,11 +46,18 @@ def fetch_last_n_signals(db_path: Path, limit: int) -> list[dict]:
         }
         if not existing_cols:
             return []
-
-        rows = conn.execute(
+        return conn.execute(
             "SELECT * FROM market_signals ORDER BY id DESC LIMIT ?",
             (max(1, limit),),
         ).fetchall()
+
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            rows = _query(conn)
+    except sqlite3.OperationalError:
+        # Fallback for WAL-mode DB owned by Docker root user when queried as non-root host user
+        with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
+            rows = _query(conn)
 
     results: list[dict] = []
     for r in rows:

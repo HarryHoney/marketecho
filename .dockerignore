@@ -1,0 +1,15 @@
+.git
+.env
+*.pem
+creds/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+news-consumer/.venv/
+news-consumer/data/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+.DS_Store

@@ -411,7 +411,7 @@ def start_us_market_close_scheduler(
 def main() -> None:
     repo_env = Path(__file__).resolve().parent.parent / ".env"
     if repo_env.exists():
-        load_dotenv(dotenv_path=repo_env, override=True)
+        load_dotenv(dotenv_path=repo_env, override=False)
 
     parser = argparse.ArgumentParser(
         description="Evaluate analyzed news signals on post-signal 5m bars (+60m & EOD) vs SPY and always-up baseline."

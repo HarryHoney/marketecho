@@ -1,6 +1,7 @@
 # Credentials & Environment
 creds/
 .env
+*.pem
 
 # Compiled Go binaries & test artifacts
 news-fetcher/main
